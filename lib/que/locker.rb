@@ -32,6 +32,13 @@ module Que
       VALUES (pg_backend_pid(), $1::integer, $2::integer[], $3::integer, $4::text, $5::boolean, $6::text[], $7::integer)
     }
 
+  SQL[:set_locker_listening] =
+    %{
+      UPDATE public.que_lockers
+      SET listening = $1::boolean
+      WHERE pid = pg_backend_pid()
+    }
+
   class Locker
     attr_reader :thread, :workers, :job_buffer, :locks, :queues, :poll_interval
 
@@ -40,6 +47,8 @@ module Que
 
     MESSAGE_RESOLVERS[:job_available] =
       -> (messages) {
+        next if paused?
+
         metajobs = messages.map { |key| Metajob.new(key) }
         push_jobs(lock_jobs(job_buffer.accept?(metajobs)))
       }
@@ -96,6 +105,12 @@ module Que
       @result_queue = ResultQueue.new
 
       @stop = false
+
+      # Pausing is driven from other threads (signal handlers, job middleware),
+      # so guard it with a mutex the locker thread also takes before buffering.
+      @pause_mutex     = Mutex.new
+      @paused          = false
+      @paused_metajobs = []
 
       Que.internal_log :locker_instantiate, self do
         {
@@ -244,6 +259,37 @@ module Que
       @stop
     end
 
+    # Stop locking new jobs without stopping the workers. Jobs already being
+    # worked run to completion; jobs waiting in the buffer are handed back to
+    # the locker thread to unlock. Safe to call from any thread, including a
+    # worker running a job.
+    def pause
+      paused =
+        @pause_mutex.synchronize do
+          next false if @stop || @paused
+          @paused = true
+          @paused_metajobs.concat(@job_buffer.clear)
+          true
+        end
+
+      Que.log(level: :info, event: :locker_paused) if paused
+    end
+
+    def resume
+      resumed =
+        @pause_mutex.synchronize do
+          next false if @stop || !@paused
+          @paused = false
+          true
+        end
+
+      Que.log(level: :info, event: :locker_resumed) if resumed
+    end
+
+    def paused?
+      @paused
+    end
+
     def wait_for_stop
       @thread.join
     end
@@ -296,13 +342,17 @@ module Que
         "{#{@workers.map(&:priority).map{|p| p || 'NULL'}.join(',')}}",
         Process.pid,
         CURRENT_HOSTNAME,
-        !!@listener,
+        !!@listener && !paused?,
         "{\"#{@queue_names.join('","')}\"}",
         Que.job_schema_version,
       ]
+      @registered_listening = !!@listener && !paused?
     end
 
     def cycle
+      unlock_jobs(take_paused_metajobs)
+      sync_listening
+
       # Poll at the start of a cycle, so that when the worker starts up we can
       # load up the queue with jobs immediately.
       poll
@@ -323,7 +373,7 @@ module Que
     end
 
     def shutdown
-      unlock_jobs(@job_buffer&.clear || [])
+      unlock_jobs(take_paused_metajobs + (@job_buffer&.clear || []))
       wait_for_shutdown
       handle_results
     end
@@ -335,7 +385,7 @@ module Que
     def poll
       # Only poll when there are pollers to use (that is, when polling is
       # enabled).
-      return unless pollers
+      return unless pollers && !paused?
 
       # Figure out what job priorities we have to fill.
       priorities = job_buffer.available_priorities
@@ -472,9 +522,13 @@ module Que
 
       good, bad = metajobs.partition{|mj| verified_ids.include?(mj.id)}
 
-      # Need to unlock any low-importance jobs the new ones may displace.
-      if displaced = @job_buffer.push(*good)
-        bad.concat(displaced)
+      @pause_mutex.synchronize do
+        if @paused
+          bad.concat(good)
+        # Need to unlock any low-importance jobs the new ones may displace.
+        elsif displaced = @job_buffer.push(*good)
+          bad.concat(displaced)
+        end
       end
 
       unlock_jobs(bad)
@@ -518,6 +572,23 @@ module Que
         Que.assert(@locks.delete?(id)) do
           "Tried to remove a local lock that didn't exist!: #{id}"
         end
+      end
+    end
+
+    # While paused, take this locker out of the notify trigger's choice, so
+    # new jobs are announced to lockers that will lock them.
+    def sync_listening
+      listening = !!@listener && !paused?
+      return if listening == @registered_listening
+
+      connection.execute :set_locker_listening, [listening]
+      @registered_listening = listening
+    end
+
+    def take_paused_metajobs
+      @pause_mutex.synchronize do
+        metajobs, @paused_metajobs = @paused_metajobs, []
+        metajobs
       end
     end
 

@@ -74,7 +74,11 @@ usage: que [options] [file/to/require] ...
         --log-internals              Log verbosely about Que's internal state. Only recommended for debugging issues
         --maximum-buffer-size [SIZE] Set maximum number of jobs to be locked and held in this process awaiting a worker (default: 8)
         --wait-period [PERIOD]       Set maximum interval between checks of the in-memory job queue, in milliseconds (default: 50)
+
+Signals: INT/TERM finish current jobs and exit, TSTP pauses locking new jobs, USR2 resumes.
 ```
+
+Sending `TSTP` to a `que` process pauses it: it stops locking new jobs (by polling or by notification), hands back any jobs waiting in its buffer, and lets the jobs already running finish, while the process and its workers stay up. A job already handed to a worker may still start just after the pause, and a `TSTP` sent while the app is still loading takes effect only once the locker has started, so the first jobs may already be locked. `USR2` resumes it. Each takes effect when the process logs `locker_paused` or `locker_resumed`; wait for that line before sending the opposite signal, since two signals pending at once are handled lowest-numbered first (on Linux, `USR2` before `TSTP`). Code running inside the process can do the same with `Que.locker.pause`, `Que.locker.resume` and `Que.locker.paused?` (not from a signal handler, where Ruby forbids the mutex they take). `INT`/`TERM` still shut down as usual while paused. `CONT` is deliberately not used, since the kernel sends it after any stop/continue cycle.
 
 Some explanation of the more unusual options:
 
