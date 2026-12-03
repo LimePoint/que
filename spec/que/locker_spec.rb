@@ -673,6 +673,228 @@ describe Que::Locker do
     end
   end
 
+  describe "when paused" do
+    def assert_alive
+      assert locker.thread.alive?
+      locker.workers.each { |worker| assert worker.thread.alive? }
+    end
+
+    it "should report whether it is paused" do
+      locker
+      refute locker.paused?
+
+      locker.pause
+      assert locker.paused?
+
+      locker.pause
+      assert locker.paused?
+
+      locker.resume
+      refute locker.paused?
+
+      locker.stop!
+    end
+
+    it "should stop being offered job notifications while paused" do
+      locker
+      sleep_until { !listening_lockers.empty? }
+
+      locker.pause
+      sleep_until { listening_lockers.empty? }
+
+      locker.resume
+      sleep_until { !listening_lockers.empty? }
+
+      locker.stop!
+    end
+
+    it "should log each pause and resume once" do
+      locker
+
+      2.times { locker.pause }
+      2.times { locker.resume }
+      locker.stop!
+
+      events = logged_messages.map { |m| m[:event] }
+      assert_equal %w[locker_paused locker_resumed], events & %w[locker_paused locker_resumed]
+      assert_equal 1, events.count('locker_paused')
+      assert_equal 1, events.count('locker_resumed')
+    end
+
+    it "should not lock jobs by polling until resumed" do
+      locker_settings.merge!(poll_interval: 0.01, listen: false)
+      locker
+      sleep_until_equal(1) { DB[:que_lockers].count }
+
+      locker.pause
+      sleep 0.1
+      polls = internal_messages(event: 'poller_polled').count
+
+      id = Que::Job.enqueue.que_attrs[:id]
+      sleep 0.2
+
+      assert_equal polls, internal_messages(event: 'poller_polled').count
+      assert_equal [id], active_jobs_dataset.select_map(:id)
+      assert_empty locked_ids
+      assert_alive
+
+      locker.resume
+      sleep_until { active_jobs_dataset.empty? }
+
+      locker.stop!
+    end
+
+    it "should not lock notified jobs until resumed" do
+      locker_settings[:poll] = false
+      locker
+      sleep_until { !listening_lockers.empty? }
+
+      locker.pause
+      sleep_until { listening_lockers.empty? }
+      ignored_id = Que::Job.enqueue.que_attrs[:id]
+
+      payload = jobs_dataset.where(id: ignored_id).select(:queue, :priority, :run_at, :id).first
+      payload[:run_at] = payload[:run_at].utc.iso8601(6)
+      DB.notify "que_listener_#{DB[:que_lockers].get(:pid)}",
+        payload: JSON.dump(payload.merge(message_type: 'job_available'))
+      sleep_until { internal_messages(event: 'listener_filtered_messages').first }
+      sleep 0.2
+
+      assert_empty internal_messages(event: 'locker_locking')
+      assert_empty locked_ids
+
+      locker.resume
+      sleep_until { !listening_lockers.empty? }
+      Que::Job.enqueue
+      sleep_until_equal([ignored_id]) { active_jobs_dataset.select_map(:id) }
+
+      locker.stop!
+    end
+
+    it "should unlock the jobs in its buffer and let running jobs finish" do
+      locker_settings.replace(worker_priorities: [10], maximum_buffer_size: 3)
+      locker
+      sleep_until_equal(1) { DB[:que_lockers].count }
+
+      running_id = BlockJob.enqueue(job_options: { priority: 5 }).que_attrs[:id]
+      $q1.pop
+      ids = 3.times.map { Que::Job.enqueue(job_options: { priority: 5 }).que_attrs[:id] }
+      sleep_until_equal(ids) { ids_in_local_queue }
+
+      locker.pause
+
+      assert_empty ids_in_local_queue
+      sleep_until_equal([running_id]) { locked_ids }
+
+      $q2.push nil
+      sleep_until { jobs_dataset.where(id: running_id).empty? }
+      sleep 0.1
+
+      assert_equal ids.sort, active_jobs_dataset.select_order_map(:id)
+      assert_equal [0], active_jobs_dataset.select_map(:error_count).uniq
+      assert_empty locked_ids
+      assert_alive
+
+      locker.stop!
+    end
+
+    it "should unlock jobs it locked while the pause arrived" do
+      locker_settings[:poll] = false
+      locker
+      sleep_until { !listening_lockers.empty? }
+
+      Que.sql_middleware.push(
+        -> (sql, _params, &block) {
+          Que.locker.pause if sql.include?('expired_at IS NULL') && sql.include?('AND id IN')
+          block.call
+        }
+      )
+
+      id = BlockJob.enqueue.que_attrs[:id]
+      sleep_until { locker.paused? }
+      sleep 0.1
+
+      assert $q1.empty?
+      assert_empty locker.job_buffer.to_a
+      sleep_until { locked_ids.empty? }
+      assert_equal [id], active_jobs_dataset.select_map(:id)
+
+      locker.stop!
+    end
+
+    it "should not deadlock when paused from inside a running job" do
+      Que.job_middleware.push(
+        -> (_job, &block) {
+          Que.locker.pause
+          block.call
+        }
+      )
+
+      locker
+      sleep_until { !listening_lockers.empty? }
+
+      running_id = BlockJob.enqueue.que_attrs[:id]
+      $q1.pop
+      assert locker.paused?
+
+      waiting_id = Que::Job.enqueue.que_attrs[:id]
+      $q2.push nil
+      sleep_until { jobs_dataset.where(id: running_id).empty? }
+      sleep 0.1
+
+      assert_equal [waiting_id], active_jobs_dataset.select_map(:id)
+      assert_alive
+
+      locker.stop!
+    end
+
+    it "should unlock the jobs in its buffer when stopped straight after pausing" do
+      locker_settings.replace(worker_priorities: [10], maximum_buffer_size: 3)
+      locker
+      sleep_until_equal(1) { DB[:que_lockers].count }
+
+      running_id = BlockJob.enqueue(job_options: { priority: 5 }).que_attrs[:id]
+      $q1.pop
+      ids = 3.times.map { Que::Job.enqueue(job_options: { priority: 5 }).que_attrs[:id] }
+      sleep_until_equal(ids) { ids_in_local_queue }
+
+      locker.pause
+      t = Thread.new { locker.stop! }
+
+      sleep_until_equal([running_id]) { locked_ids }
+
+      $q2.push nil
+      t.join
+
+      assert_equal ids.sort, active_jobs_dataset.select_order_map(:id)
+    end
+
+    it "should still stop cleanly" do
+      locker
+      sleep_until_equal(1) { DB[:que_lockers].count }
+
+      locker.pause
+      workers = locker.workers
+      locker.stop!
+
+      workers.each { |worker| assert_equal false, worker.thread.status }
+      assert_equal 0, DB[:que_lockers].count
+    end
+
+    it "should ignore pause and resume once stopped" do
+      locker.stop!
+      locker.pause
+      refute locker.paused?
+    end
+
+    it "should stay paused if resumed once stopped" do
+      locker.pause
+      locker.stop!
+      locker.resume
+      assert locker.paused?
+    end
+  end
+
   describe "when told to shut down" do
     it "with #stop should inform its workers to stop" do
       BlockJob.enqueue

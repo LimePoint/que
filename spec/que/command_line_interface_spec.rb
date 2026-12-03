@@ -3,6 +3,9 @@
 require 'spec_helper'
 
 require 'securerandom'
+require 'tmpdir'
+require 'fileutils'
+require 'rbconfig'
 require 'que/command_line_interface'
 
 describe Que::CommandLineInterface do
@@ -473,5 +476,127 @@ MSG
     )
 
     assert_equal({ file_name => true }, LOADED_FILES)
+  end
+
+  describe "when a real que process is signalled" do
+    let(:dir) { Dir.mktmpdir('que-signal-spec') }
+
+    after do
+      if @pid
+        begin
+          Process.kill('KILL', @pid)
+          Process.wait(@pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+        end
+      end
+
+      puts File.read(File.join(dir, 'que.log')) if failure && File.exist?(File.join(dir, 'que.log'))
+      FileUtils.rm_rf(dir)
+    end
+
+    def spawn_que(app_code = '')
+      jobs_file = File.join(dir, 'jobs.rb')
+
+      File.write(jobs_file, <<~RUBY)
+        require 'que'
+        require 'sequel'
+
+        Que.connection = Sequel.connect(ENV.fetch('DATABASE_URL'))
+
+        #{app_code}
+
+        class SignalSpecJob < Que::Job
+          def run(name)
+            File.write(File.join(#{dir.inspect}, "started-\#{name}"), '')
+            sleep 0.01 until File.exist?(File.join(#{dir.inspect}, "release-\#{name}"))
+          end
+        end
+      RUBY
+
+      @pid =
+        spawn(
+          { 'DATABASE_URL' => QUE_URL },
+          RbConfig.ruby, '-Ilib', 'bin/que', '--worker-count', '1', '--poll-interval', '0.1', jobs_file,
+          [:out, :err] => File.join(dir, 'que.log'),
+        )
+
+      sleep_until(timeout: 30) { DB[:que_lockers].where(ruby_pid: @pid).any? }
+    end
+
+    def enqueue(name)
+      Que::Job.enqueue(name, job_options: { job_class: 'SignalSpecJob' }).que_attrs[:id]
+    end
+
+    def started?(name)
+      File.exist?(File.join(dir, "started-#{name}"))
+    end
+
+    def release(name)
+      File.write(File.join(dir, "release-#{name}"), '')
+    end
+
+    def process_state
+      File.read("/proc/#{@pid}/stat")[/\) (\S)/, 1]
+    end
+
+    it "should pause on TSTP, ignore CONT, resume on USR2 and still exit cleanly on TERM" do
+      spawn_que
+
+      running_id = enqueue('running')
+      sleep_until { started?('running') }
+
+      Process.kill('TSTP', @pid)
+      Process.kill('TSTP', @pid)
+      sleep 0.3
+      waiting_id = enqueue('waiting')
+      sleep 0.5
+
+      refute started?('waiting')
+      assert_equal [running_id], locked_ids
+      refute_equal 'T', process_state
+
+      Process.kill('CONT', @pid)
+      sleep 0.5
+
+      refute started?('waiting')
+
+      release('running')
+      sleep_until { jobs_dataset.where(id: running_id).empty? }
+      sleep 0.3
+
+      refute started?('waiting')
+      assert_empty locked_ids
+      refute_equal 'T', process_state
+
+      Process.kill('USR2', @pid)
+      sleep_until { started?('waiting') }
+      release('waiting')
+      sleep_until { jobs_dataset.where(id: waiting_id).empty? }
+
+      Process.kill('TSTP', @pid)
+      sleep 0.3
+      enqueue('after')
+      Process.kill('TERM', @pid)
+      _, status = Process.wait2(@pid)
+      @pid = nil
+
+      assert_equal 0, status.exitstatus
+      refute started?('after')
+    end
+
+    it "should keep pausing and resuming when the app traps TSTP and USR2 itself" do
+      spawn_que("trap('TSTP') {}\ntrap('USR2') {}")
+
+      Process.kill('TSTP', @pid)
+      sleep 0.3
+      enqueue('waiting')
+      sleep 0.5
+
+      refute started?('waiting')
+
+      Process.kill('USR2', @pid)
+      sleep_until { started?('waiting') }
+      release('waiting')
+    end
   end
 end

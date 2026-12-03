@@ -71,6 +71,16 @@
       matching `--connection-host [HOST]` / `--connection-port [PORT]` flags. Either or both
       override the corresponding key on the locker's derived `connection_args` (whether derived
       from the pool or from `--connection-url`), leaving credentials/database untouched.
+    + `Que::Locker#pause`, `#resume` and `#paused?`. A paused locker locks no new jobs (neither
+      polled nor notified), unlocks the jobs waiting in its buffer, and lets running jobs finish,
+      leaving its workers and the process up. Safe to call from any thread, including from job
+      middleware. No-ops once the locker is stopping. Each change logs `locker_paused` or
+      `locker_resumed`. The `que` CLI pauses on `TSTP` and resumes on `USR2`; `INT`/`TERM` still
+      shut it down while paused. A paused locker marks itself as not listening, so the notify
+      trigger announces new jobs to the other lockers, and marks itself listening again on its next
+      cycle after resuming. While no listening locker is available, new jobs are announced to no
+      one, and a notification already on its way to a locker that has just paused is dropped;
+      without polling, such jobs wait until a polling locker finds them.
 
 ## 2.4.1 (2024-10-28)
 

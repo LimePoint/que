@@ -185,6 +185,10 @@ module Que
               ) do |p|
               options[:pidfile] = File.expand_path(p)
             end
+
+            opts.separator ""
+            opts.separator "Signals: INT/TERM finish current jobs and exit, " \
+              "TSTP pauses locking new jobs, USR2 resumes."
           end
 
         parser.parse!(args)
@@ -213,6 +217,17 @@ OUTPUT
           end
         end
 
+        # Trap handlers can't take the locker's mutex, so queue the request
+        # and act on it from the loop below. Trapped before loading the app so a
+        # signal sent during a slow boot is queued, not lost or fatal, and again
+        # after, so a trap the app installs for either signal doesn't replace ours.
+        $que_pause_requests = []
+        trap_pause_signals = lambda do
+          trap('TSTP') { $que_pause_requests << :pause }
+          trap('USR2') { $que_pause_requests << :resume }
+        end
+        trap_pause_signals.call
+
         args.each do |file|
           begin
             require file
@@ -221,6 +236,8 @@ OUTPUT
             return 1
           end
         end
+
+        trap_pause_signals.call
 
         Que.logger ||= Logger.new(STDOUT)
 
@@ -278,6 +295,9 @@ OUTPUT
 
         loop do
           sleep 0.01
+          while (request = $que_pause_requests.shift)
+            locker.public_send(request)
+          end
           break if $stop_que_executable || locker.stopping? || !locker.thread.alive?
         end
 
