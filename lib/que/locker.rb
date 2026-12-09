@@ -185,12 +185,13 @@ module Que
             c = conn.wrapped_connection
 
             {
-              host:     c.host,
-              user:     c.user,
-              password: c.pass,
-              port:     c.port,
-              dbname:   c.db,
-            }
+              host:             c.host,
+              user:             c.user,
+              password:         c.pass,
+              port:             c.port,
+              dbname:           c.db,
+              application_name: c.conninfo_hash[:application_name],
+            }.reject { |_, value| value.nil? || value == '' }
           end
         end
 
