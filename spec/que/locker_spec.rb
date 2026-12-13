@@ -114,6 +114,17 @@ describe Que::Locker do
       locker.stop!
     end
 
+    it "should keep the application_name of the pool's connections" do
+      Que.connection = Pond.new { PG::Connection.open("#{QUE_URL}?application_name=pool-application-name") }
+      locker
+
+      pid = nil
+      sleep_until { pid = DB[:que_lockers].select_map(:pid).first }
+      assert_equal 'pool-application-name', DB[:pg_stat_activity].where(pid: pid).get(:application_name)
+
+      locker.stop!
+    end
+
     it "should have a high-priority work thread" do
       sleep_until_equal(1) { locker.thread.priority }
 
